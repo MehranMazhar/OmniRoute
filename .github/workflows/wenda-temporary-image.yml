@@ -1,0 +1,88 @@
+name: Wenda temporary OmniRoute image
+on:
+  push:
+    branches:
+      - wenda-build/agnes-3.8.55
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: wenda-omniroute-candidate
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      IMAGE: ghcr.io/mehranmazhar/omniroute-wenda
+      TAG: 3.8.55-agnes-${{ github.sha }}
+    steps:
+      - name: Checkout pinned candidate source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify candidate version
+        run: |
+          test "$(node -p "require('./package.json').version")" = 3.8.55
+          git show --oneline --no-patch HEAD
+          free -h
+          df -h /
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - name: Build candidate using the official Dockerfile
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          target: runner-base
+          platforms: linux/amd64
+          build-args: |
+            OMNIROUTE_USE_TURBOPACK=0
+            OMNIROUTE_BUILD_MEMORY_MB=12288
+            OMNIROUTE_BUILD_WORKERS=2
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}:${{ env.TAG }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/MehranMazhar/OmniRoute
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=3.8.55-agnes
+      - name: Smoke-test without production credentials or network access
+        shell: bash
+        run: |
+          set -euo pipefail
+          container=wenda-omniroute-candidate
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          docker run --detach --name "$container" --network none \
+            -e REQUIRE_API_KEY=true \
+            -e JWT_SECRET="$(openssl rand -hex 48)" \
+            -e API_KEY_SECRET="$(openssl rand -hex 32)" \
+            -e INITIAL_PASSWORD="$(openssl rand -hex 20)" \
+            "$IMAGE:$TAG"
+          for attempt in $(seq 1 60); do
+            health="$(docker inspect --format '{{.State.Health.Status}}' "$container")"
+            if [ "$health" = healthy ]; then
+              docker exec "$container" node -e "fetch('http://127.0.0.1:20128/healthz').then(r=>{if(!r.ok)process.exit(1);console.log('healthz:',r.status)}).catch(()=>process.exit(1))"
+              exit 0
+            fi
+            if [ "$(docker inspect --format '{{.State.Status}}' "$container")" = exited ]; then
+              echo 'Candidate exited before healthy'; exit 1
+            fi
+            sleep 3
+          done
+          echo "Candidate did not become healthy: $health"
+          exit 1
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish only smoke-tested immutable candidate
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE:$TAG"
+          digest="$(docker image inspect "$IMAGE:$TAG" --format '{{index .RepoDigests 0}}')"
+          test -n "$digest"
+          printf 'Image: `%s`\n\nDigest: `%s`\n' "$IMAGE:$TAG" "$digest" >> "$GITHUB_STEP_SUMMARY"

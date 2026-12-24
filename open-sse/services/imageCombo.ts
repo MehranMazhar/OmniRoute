@@ -100,6 +100,8 @@ export interface RunImageComboTargetsOptions<T extends ImageComboTarget> {
   onSuccess?: (credentials: unknown) => Promise<void>;
   /** Default error text when a dispatch failure carries no string error. */
   failureLabel?: string;
+  /** Agnes-backed plans only advance after an explicit upstream quota failure. */
+  quotaOnlyFallback?: boolean;
 }
 
 /**
@@ -184,6 +186,18 @@ export async function runImageComboTargets<T extends ImageComboTarget>(
     // Classify the failure
     const status = result.status || 500;
     const error = typeof result.error === "string" ? result.error : failureLabel;
+
+    // A provider moderation refusal (including an ambiguous 400/403) must not
+    // be routed to Agnes. Only a clear 429 quota error may advance a dispatched
+    // request in an Agnes-backed plan; preflight skips above remain safe.
+    if (
+      opts.quotaOnlyFallback &&
+      (status !== 429 ||
+        /moderation|safety|content.?policy|unsafe/i.test(error) ||
+        !/rate.?limit|quota|usage.?limit|too many requests/i.test(error))
+    ) {
+      return { outcome: "terminal", provider, status, error, fallbackCount };
+    }
 
     // Bad-model/auth failures are local to the provider account that handled
     // the attempt. A genuinely different provider/account may still succeed;
@@ -310,6 +324,9 @@ export async function executeImageCombo(
   //    loop; generation only injects its own dispatch (handleImageGeneration) so
   //    /v1/images/edits can reuse the exact same iteration semantics (#12547).
   const run = await runImageComboTargets(imageTargets, {
+    quotaOnlyFallback: imageTargets.some(
+      (target) => parseImageModel(target.modelStr).provider === "agnes"
+    ),
     resolveProvider: (target) => parseImageModel(target.modelStr),
     resolveCredentials: (provider, target) =>
       resolveImageTargetCredentials(provider, target, allowedConnections),
@@ -327,7 +344,14 @@ export async function executeImageCombo(
         () =>
           handleImageGeneration({
             prepareFalInput: auth.prepareFalInput,
-            body: { ...body, model: target.modelStr },
+            body: {
+              ...body,
+              model: target.modelStr,
+              ...(provider === "agnes" &&
+              (body.response_format === undefined || body.response_format === "b64_json")
+                ? { response_format: "b64_json", return_base64: true }
+                : {}),
+            },
             credentials,
             log,
             signal: auth.request?.signal || null,

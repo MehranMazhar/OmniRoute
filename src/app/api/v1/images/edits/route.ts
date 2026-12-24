@@ -93,6 +93,7 @@ export async function OPTIONS() {
 }
 
 const MAX_NON_CODEX_IMAGE_EDIT_REFERENCES = 1;
+const AGNES_MAX_EDIT_REFERENCES = 2;
 
 /** Keep the legacy hosted-tool bound while matching the documented GPT Image edit cap. */
 function validateCodexReferencesForModel(
@@ -264,6 +265,7 @@ function classifyImageEditTarget(
       providerConfig.format === "adobe-firefly-image" ||
       providerConfig.format === "syntx-image" ||
       providerConfig.format === "leonardo-image" ||
+      (providerConfig.format === "agnes-image" && parsed.model === "agnes-image-2.5-flash") ||
       (providerConfig.format === "fal-ai" &&
         isFalImageEditModel(parsed.model, getFalCompatibilityPreparer() !== null)) ||
       providerConfig.id === "openrouter"
@@ -281,6 +283,43 @@ function classifyImageEditTarget(
   return null;
 }
 
+/** Convert every validated multipart reference to the existing native Agnes generation contract. */
+async function dispatchAgnesEdit(
+  modelStr: string,
+  credentials: unknown,
+  ctx: ImageEditContext
+): Promise<ImageComboDispatchResult> {
+  if (ctx.hasMask)
+    return { success: false, status: 400, error: "Agnes image edits do not support masks" };
+  if (ctx.images.length < 1 || ctx.images.length > AGNES_MAX_EDIT_REFERENCES) {
+    return {
+      success: false,
+      status: 400,
+      error: "Agnes image edits support one or two reference images",
+    };
+  }
+  if (ctx.images.some((image) => !["image/png", "image/jpeg", "image/webp"].includes(image.mime))) {
+    return { success: false, status: 400, error: "Unsupported Agnes reference image type" };
+  }
+  const responseFormat = ctx.responseFormat || "b64_json";
+  return (await handleImageGeneration({
+    body: {
+      model: modelStr,
+      prompt: ctx.prompt,
+      size: !ctx.size || ctx.size === "auto" ? "1024x1024" : ctx.size,
+      image_urls: ctx.images.map(
+        ({ mime, bytes }) => `data:${mime};base64,${bytes.toString("base64")}`
+      ),
+      response_format: responseFormat,
+      return_base64: responseFormat === "b64_json",
+      n: 1,
+    },
+    credentials: credentials as never,
+    log,
+    signal: ctx.request.signal,
+  })) as ImageComboDispatchResult;
+}
+
 /**
  * Dispatch a single edit-capable target with already-resolved credentials, and
  * return a normalized {success,data,status,error}. Reuses the same provider
@@ -293,6 +332,9 @@ async function dispatchImageEditTarget(
 ): Promise<ImageComboDispatchResult> {
   const { parsed, providerConfig, modelStr } = target;
   const { prompt, size, responseFormat, images, imageBytes, imageMime, request } = ctx;
+  if (providerConfig?.format === "agnes-image" && parsed.model === "agnes-image-2.5-flash") {
+    return dispatchAgnesEdit(modelStr, credentials, ctx);
+  }
 
   // Built-in Codex — native Responses hosted tool for reference-image edits.
   if (providerConfig?.format === "codex-responses") {
@@ -565,6 +607,7 @@ async function executeImageEditCombo(comboName: string, ctx: ImageEditContext): 
     targets: editTargets,
   });
   const run = await runImageComboTargets(orderedTargets, {
+    quotaOnlyFallback: orderedTargets.some((target) => target.parsed.provider === "agnes"),
     resolveProvider: (target) => ({ provider: target.credKey, model: target.parsed.model }),
     resolveCredentials: (_provider, target) =>
       getProviderCredentialsWithQuotaPreflight(
@@ -742,6 +785,36 @@ async function postHandler(request: Request, _context?: unknown) {
   // reference images; other non-Codex stay at 1.
   const isGeminiImageEdit =
     providerConfig?.format === "gemini-image" || parsed.provider === "antigravity";
+  if (providerConfig?.format === "agnes-image" && parsed.model === "agnes-image-2.5-flash") {
+    const preflight = await syntxEditPreflight(parsed.provider, allowedConnections, resolvedModel);
+    if (preflight instanceof Response) return preflight;
+    const result = await runImageRequestWithAccounting(
+      editAccounting(accounting, parsed.provider, parsed.model, preflight.credentials),
+      () =>
+        dispatchAgnesEdit(resolvedModel, preflight.credentials, {
+          options: input.options,
+          prompt,
+          size,
+          responseFormat,
+          images,
+          imageBytes,
+          imageMime,
+          imageInputCount,
+          hasMask,
+          allowedConnections,
+          request,
+          accounting,
+        })
+    );
+    if (result.success) {
+      await clearRecoveredProviderState(preflight.credentials as never);
+      return jsonResponse(result.data);
+    }
+    return jsonResponse(
+      toJsonErrorPayload(result.error, "Image edit provider error"),
+      result.status || 502
+    );
+  }
   const maxRefsForProvider =
     providerConfig?.format === "adobe-firefly-image"
       ? 4
