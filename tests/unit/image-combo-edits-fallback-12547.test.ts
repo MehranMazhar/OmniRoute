@@ -24,6 +24,7 @@ process.env.API_KEY_SECRET = process.env.API_KEY_SECRET || "image-combo-edits-12
 process.env.JWT_SECRET = process.env.JWT_SECRET || "image-combo-edits-12547-jwt";
 
 const core = await import("../../src/lib/db/core.ts");
+const { closeCallLogSaves, waitForCallLogSaves } = await import("../../src/lib/usage/callLogs.ts");
 const providersDb = await import("../../src/lib/db/providers.ts");
 const apiKeysDb = await import("../../src/lib/db/apiKeys.ts");
 const combosDb = await import("../../src/lib/db/combos.ts");
@@ -41,6 +42,7 @@ interface ImageResponseBody {
 const originalFetch = globalThis.fetch;
 
 async function resetStorage() {
+  assert.equal(await waitForCallLogSaves(15_000), true);
   globalThis.fetch = originalFetch;
   apiKeysDb.resetApiKeyState();
   core.resetDbInstance();
@@ -67,11 +69,17 @@ function dataUrlPng(bytes: number[]): string {
 
 const REF_A = dataUrlPng([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]);
 
-function editRequest(model: string, images: string[] = [REF_A]): Request {
+function editRequest(
+  model: string,
+  images: string[] = [REF_A],
+  options: Record<string, unknown> = {},
+  init: RequestInit = {}
+): Request {
   return new Request("http://localhost/api/v1/images/edits", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ model, prompt: "add a red hat", images }),
+    body: JSON.stringify({ model, prompt: "add a red hat", images, ...options }),
+    ...init,
   });
 }
 
@@ -90,7 +98,8 @@ test.beforeEach(async () => {
   await resetStorage();
 });
 
-test.after(() => {
+test.after(async () => {
+  await closeCallLogSaves(15_000);
   globalThis.fetch = originalFetch;
   apiKeysDb.resetApiKeyState();
   core.resetDbInstance();
@@ -276,8 +285,230 @@ test("Agnes backup runs through the actual edit combo after skipped Codex creden
   assert.equal(calls.length, 1);
   assert.deepEqual((calls[0].body.extra_body as { image: string[] }).image, [REF_A, REF_B]);
 });
-test("Agnes rejects masks rather than silently dropping them", async () => {
+for (const upstreamStatus of [200, 400]) {
+  test(`Two-reference Leonardo combo skips local rejection and handles Codex upstream ${upstreamStatus}`, async () => {
+    await seedAgnesConnection();
+    await providersDb.createProviderConnection({
+      provider: "leonardo",
+      authType: "apikey",
+      name: "leonardo-edit-candidate",
+      apiKey: "leonardo-fixture",
+      isActive: true,
+      testStatus: "active",
+    });
+    await providersDb.createProviderConnection({
+      provider: "codex",
+      authType: "apikey",
+      name: "codex-edit-candidate",
+      apiKey: "codex-fixture",
+      isActive: true,
+      testStatus: "active",
+    });
+    await combosDb.createCombo({
+      name: "leonardo-two-ref-then-codex",
+      strategy: "priority",
+      models: ["leonardo/phoenix", "codex/gpt-image-2.5-flare", AGNES_MODEL],
+    });
+    const calls: string[] = [];
+    globalThis.fetch = async (url, init) => {
+      calls.push(String(url));
+      assert.match(String(url), /chatgpt\.com\/backend-api\/codex\/images\/edits$/);
+      const body = JSON.parse(String(init?.body));
+      assert.deepEqual(
+        body.images,
+        [REF_A, REF_B].map((image_url) => ({ image_url }))
+      );
+      return upstreamStatus === 200
+        ? Response.json({ created: 123, data: [{ b64_json: "test-image" }] })
+        : Response.json(
+            { error: { message: "Ordinary upstream invalid request" } },
+            { status: 400 }
+          );
+    };
+    const direct = await imageEditRoute.POST(editRequest("leonardo/phoenix", [REF_A, REF_B]));
+    assert.equal(direct.status, 400);
+    assert.equal(calls.length, 0, "direct Leonardo must not upload unsupported references");
+    const response = await imageEditRoute.POST(
+      editRequest("leonardo-two-ref-then-codex", [REF_A, REF_B])
+    );
+    assert.equal(response.status, upstreamStatus, await response.text());
+    assert.equal(calls.length, 1, "neither Leonardo nor Agnes may receive a request");
+  });
+}
+
+test("Multipart Agnes output flag is boolean and explicit response format wins", async () => {
   await seedAgnesConnection();
+  await combosDb.createCombo({
+    name: "agnes-multipart-output",
+    strategy: "priority",
+    models: [AGNES_MODEL],
+  });
+  const calls = captureAgnesRequests();
+  for (const model of [AGNES_MODEL, "agnes-multipart-output"]) {
+    for (const [returnBase64, format, expected] of [
+      ["false", undefined, false],
+      ["true", undefined, true],
+      ["false", "b64_json", true],
+      ["true", "url", false],
+    ] as const) {
+      const form = new FormData();
+      form.set("model", model);
+      form.set("prompt", "Edit reference");
+      form.set("return_base64", returnBase64);
+      if (format !== undefined) form.set("response_format", format);
+      form.set(
+        "image",
+        new Blob([Buffer.from(REF_A.split(",")[1], "base64")], { type: "image/png" }),
+        "source.png"
+      );
+      const response = await imageEditRoute.POST(
+        new Request("http://localhost/v1/images/edits", { method: "POST", body: form })
+      );
+      assert.equal(response.status, 200);
+      assert.equal(calls.at(-1)?.body.return_base64, expected);
+      if (format !== undefined) {
+        assert.equal(
+          (calls.at(-1)?.body.extra_body as { response_format?: string }).response_format,
+          format
+        );
+      }
+    }
+  }
+  assert.equal(calls.length, 8);
+});
+
+test("Direct and combo Agnes edits preserve ratio precedence including explicit null", async () => {
+  await seedAgnesConnection();
+  await combosDb.createCombo({
+    name: "agnes-ratio-edit",
+    strategy: "priority",
+    models: [AGNES_MODEL],
+  });
+  const calls = captureAgnesRequests();
+  for (const model of [AGNES_MODEL, "agnes-ratio-edit"]) {
+    for (const [options, expectedRatio] of [
+      [{ aspect_ratio: "16:9" }, "16:9"],
+      [{ ratio: "4:3", aspect_ratio: "16:9" }, "4:3"],
+      [{ ratio: null, aspect_ratio: "16:9" }, null],
+    ] as const) {
+      const response = await imageEditRoute.POST(
+        editRequest(model, [REF_A], { ...options, size: "1024x768" })
+      );
+      assert.equal(response.status, 200);
+      assert.equal(calls.at(-1)?.body.ratio, expectedRatio);
+      assert.equal(calls.at(-1)?.body.size, "1024x768");
+    }
+  }
+  assert.equal(calls.length, 6);
+});
+
+test("A free-plan Codex target is skipped locally before a healthy edit target and Agnes", async () => {
+  await seedAgnesConnection();
+  await seedOpenRouterConnection();
+  await providersDb.createProviderConnection({
+    provider: "codex",
+    authType: "apikey",
+    name: "codex-free-edit",
+    apiKey: "codex-free-fixture",
+    isActive: true,
+    testStatus: "active",
+    providerSpecificData: { chatgptPlanType: "free" },
+  });
+  await combosDb.createCombo({
+    name: "codex-free-before-healthy",
+    strategy: "priority",
+    models: [
+      "codex/gpt-image-2.5-flare",
+      "openrouter/google/gemini-3.1-flash-image-preview",
+      AGNES_MODEL,
+    ],
+  });
+  const calls: string[] = [];
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    assert.match(String(url), /openrouter\.ai\//);
+    return Response.json({ created: 123, data: [{ b64_json: "test-image" }] });
+  };
+  const response = await imageEditRoute.POST(editRequest("codex-free-before-healthy"));
+  assert.equal(response.status, 200, await response.text());
+  assert.equal(calls.length, 1);
+});
+
+for (const scenario of [
+  {
+    name: "structured quota",
+    error: { type: "usage_limit_reached", message: "Image request unavailable" },
+    expectedStatus: 200,
+  },
+  {
+    name: "generic resource exhaustion",
+    error: { status: "RESOURCE_EXHAUSTED", message: "Malformed system payload" },
+    expectedStatus: 429,
+  },
+  {
+    name: "resource exhaustion with explicit quota evidence",
+    error: { status: "RESOURCE_EXHAUSTED", message: "Individual quota reached" },
+    expectedStatus: 200,
+  },
+  {
+    name: "generic quota mention without exhaustion",
+    error: { status: "RESOURCE_EXHAUSTED", message: "Quota is not the reason" },
+    expectedStatus: 429,
+  },
+  {
+    name: "policy refusal with quota wording",
+    error: { code: "content_policy_violation", type: "quota_exceeded", message: "Quota exceeded" },
+    expectedStatus: 429,
+  },
+]) {
+  test(`Actual Codex edit combo handles ${scenario.name} before Agnes`, async (t) => {
+    const originalFlag = process.env.PROVIDER_SAFETY_STOPS_TERMINAL;
+    process.env.PROVIDER_SAFETY_STOPS_TERMINAL = "false";
+    t.after(() => {
+      if (originalFlag === undefined) delete process.env.PROVIDER_SAFETY_STOPS_TERMINAL;
+      else process.env.PROVIDER_SAFETY_STOPS_TERMINAL = originalFlag;
+    });
+    await seedAgnesConnection();
+    await providersDb.createProviderConnection({
+      provider: "codex",
+      authType: "apikey",
+      name: "codex-images-edit",
+      apiKey: "codex-test-token",
+      isActive: true,
+      testStatus: "active",
+      providerSpecificData: {},
+    });
+    await combosDb.createCombo({
+      name: "codex-then-agnes",
+      strategy: "priority",
+      models: ["codex/gpt-image-2.5-flare", AGNES_MODEL],
+    });
+    const calls: string[] = [];
+    globalThis.fetch = async (url, init) => {
+      const address = String(url);
+      calls.push(address);
+      if (address.endsWith("/backend-api/codex/images/edits")) {
+        return Response.json({ error: scenario.error }, { status: 429 });
+      }
+      assert.match(address, /apihub\.agnes-ai\.com\/v1\/images\/generations$/);
+      const body = JSON.parse(String(init?.body));
+      assert.deepEqual(body.extra_body.image, [REF_A, REF_B]);
+      return Response.json({ created: 123, data: [{ b64_json: "test-image" }] });
+    };
+    const response = await imageEditRoute.POST(editRequest("codex-then-agnes", [REF_A, REF_B]));
+    assert.equal(response.status, scenario.expectedStatus, await response.text());
+    assert.match(calls[0], /chatgpt\.com\/backend-api\/codex\/images\/edits$/);
+    assert.equal(calls.length, scenario.expectedStatus === 200 ? 2 : 1);
+  });
+}
+
+test("Direct Agnes and Agnes-only combo reject masks rather than silently dropping them", async () => {
+  await seedAgnesConnection();
+  await combosDb.createCombo({
+    name: "agnes-mask-only",
+    strategy: "priority",
+    models: [AGNES_MODEL],
+  });
   const calls = captureAgnesRequests();
   const form = new FormData();
   form.set("model", AGNES_MODEL);
@@ -285,13 +516,165 @@ test("Agnes rejects masks rather than silently dropping them", async () => {
   const file = new Blob([Buffer.from(REF_A.split(",")[1], "base64")], { type: "image/png" });
   form.set("image", file, "source.png");
   form.set("mask", file, "mask.png");
-  const response = await imageEditRoute.POST(
-    new Request("http://localhost/v1/images/edits", { method: "POST", body: form })
-  );
-  assert.equal(response.status, 400);
+  for (const model of [AGNES_MODEL, "agnes-mask-only"]) {
+    form.set("model", model);
+    const response = await imageEditRoute.POST(
+      new Request("http://localhost/v1/images/edits", { method: "POST", body: form })
+    );
+    assert.equal(response.status, 400);
+    assert.match(JSON.stringify(await response.json()), /mask/i);
+  }
   assert.equal(calls.length, 0);
-  assert.match(JSON.stringify(await response.json()), /mask/i);
 });
+test("Direct Agnes edits refuse credentials excluded from the caller key scope", async () => {
+  await seedAgnesConnection();
+  const allowed = await seedOpenRouterConnection();
+  const caller = await apiKeysDb.createApiKey("scoped edit caller", "test-machine", [], {
+    allowedConnections: [allowed.id],
+  });
+  const calls = captureAgnesRequests();
+  const response = await imageEditRoute.POST(
+    editRequest(
+      AGNES_MODEL,
+      [REF_A],
+      {},
+      {
+        headers: { "content-type": "application/json", authorization: `Bearer ${caller.key}` },
+      }
+    )
+  );
+  assert.equal(response.status, 403);
+  assert.equal(calls.length, 0);
+  assert.match(JSON.stringify(await response.json()), /connection allowlist/);
+});
+
+test("Agnes direct and Agnes-only combo reject multiple output images before dispatch", async () => {
+  await seedAgnesConnection();
+  await combosDb.createCombo({ name: "agnes-only", strategy: "priority", models: [AGNES_MODEL] });
+  const calls = captureAgnesRequests();
+  for (const model of [AGNES_MODEL, "agnes-only"]) {
+    const form = new FormData();
+    form.set("model", model);
+    form.set("prompt", "Edit reference");
+    form.set("n", "2");
+    form.set(
+      "image",
+      new Blob([Buffer.from(REF_A.split(",")[1], "base64")], { type: "image/png" }),
+      "source.png"
+    );
+    for (const request of [
+      editRequest(model, [REF_A], { n: 2 }),
+      new Request("http://localhost/v1/images/edits", { method: "POST", body: form }),
+    ]) {
+      const response = await imageEditRoute.POST(request);
+      assert.equal(response.status, 400);
+      assert.match(JSON.stringify(await response.json()), /one output image/i);
+    }
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("Direct Agnes and Agnes-only combo reject unsupported reference MIME before dispatch", async () => {
+  await seedAgnesConnection();
+  await combosDb.createCombo({
+    name: "agnes-type-only",
+    strategy: "priority",
+    models: [AGNES_MODEL],
+  });
+  const calls = captureAgnesRequests();
+  for (const model of [AGNES_MODEL, "agnes-type-only"]) {
+    const form = new FormData();
+    form.set("model", model);
+    form.set("prompt", "Edit reference");
+    form.set("image", new Blob(["GIF89a"], { type: "image/gif" }), "source.gif");
+    const response = await imageEditRoute.POST(
+      new Request("http://localhost/v1/images/edits", { method: "POST", body: form })
+    );
+    assert.equal(response.status, 400);
+    assert.match(JSON.stringify(await response.json()), /Unsupported Agnes reference image type/i);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("Agnes-only combo rejects unsupported reference count before dispatch", async () => {
+  await seedAgnesConnection();
+  await combosDb.createCombo({
+    name: "agnes-only-refs",
+    strategy: "priority",
+    models: [AGNES_MODEL],
+  });
+  const calls = captureAgnesRequests();
+  const response = await imageEditRoute.POST(editRequest("agnes-only-refs", [REF_A, REF_B, REF_A]));
+  assert.equal(response.status, 400);
+  assert.match(JSON.stringify(await response.json()), /one or two reference images/i);
+  assert.equal(calls.length, 0);
+});
+
+test("Edit combo skips locally incompatible Agnes, preserving all references for Codex", async () => {
+  await seedAgnesConnection();
+  await providersDb.createProviderConnection({
+    provider: "codex",
+    authType: "apikey",
+    name: "codex-edit-test",
+    apiKey: "test-codex-only",
+    isActive: true,
+    testStatus: "active",
+  });
+  await combosDb.createCombo({
+    name: "agnes-incompatible-first",
+    strategy: "priority",
+    models: [AGNES_MODEL, "codex/gpt-image-2.5-flare"],
+  });
+  const calls: string[] = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push(String(url));
+    assert.match(String(url), /chatgpt\.com\/backend-api\/codex\/images\/edits$/);
+    const body = JSON.parse(String(init?.body));
+    assert.deepEqual(
+      body.images,
+      [REF_A, REF_B, REF_A].map((image_url) => ({ image_url }))
+    );
+    return Response.json({ created: 123, data: [{ b64_json: "test-image" }] });
+  };
+  const response = await imageEditRoute.POST(
+    editRequest("agnes-incompatible-first", [REF_A, REF_B, REF_A])
+  );
+  assert.equal(response.status, 200, await response.text());
+  assert.equal(calls.length, 1);
+});
+
+test("Agnes edit route forwards cancellation only with image long jobs enabled", async (t) => {
+  await seedAgnesConnection();
+  const originalFlag = process.env.IMAGE_GENERATION_LONG_JOBS;
+  t.after(() => {
+    if (originalFlag === undefined) delete process.env.IMAGE_GENERATION_LONG_JOBS;
+    else process.env.IMAGE_GENERATION_LONG_JOBS = originalFlag;
+  });
+  for (const enabled of [true, false]) {
+    process.env.IMAGE_GENERATION_LONG_JOBS = enabled ? "true" : "false";
+    const controller = new AbortController();
+    let fetchCalled = false;
+    globalThis.fetch = async (_url, init) => {
+      fetchCalled = true;
+      controller.abort();
+      if (init?.signal?.aborted) throw new DOMException("The operation was aborted", "AbortError");
+      return Response.json({ created: 123, data: [{ b64_json: "test-image" }] });
+    };
+    const response = await imageEditRoute.POST(
+      editRequest(
+        AGNES_MODEL,
+        [REF_A],
+        {},
+        {
+          signal: controller.signal,
+        }
+      )
+    );
+    assert.ok(fetchCalled);
+    assert.equal(response.status, enabled ? 499 : 200);
+  }
+});
+
 test("Agnes fallback generation sets inline response flags for an ordinary client", async () => {
   await seedAgnesConnection();
   await combosDb.createCombo({
@@ -316,4 +699,390 @@ test("Agnes fallback generation sets inline response flags for an ordinary clien
     (calls[0].body.extra_body as { response_format: string }).response_format,
     "b64_json"
   );
+});
+
+test("Agnes direct and combo edits preserve nested output options without arbitrary native-body overrides", async () => {
+  await seedAgnesConnection();
+  await combosDb.createCombo({
+    name: "agnes-nested-edit-output",
+    strategy: "priority",
+    models: [AGNES_MODEL],
+  });
+  const calls = captureAgnesRequests();
+  const cases: Array<{
+    options: Record<string, unknown>;
+    expectedInline?: boolean;
+    expectedExtra: Record<string, unknown>;
+  }> = [
+    {
+      options: { extra_body: { response_format: "url" } },
+      expectedExtra: { response_format: "url" },
+    },
+    {
+      options: { extra_body: { response_format: "b64_json" } },
+      expectedExtra: { response_format: "b64_json" },
+    },
+    {
+      options: { extra_body: { response_format: null } },
+      expectedExtra: { response_format: null },
+    },
+    { options: { extra_body: { return_base64: false } }, expectedExtra: { return_base64: false } },
+    { options: { extra_body: { return_base64: "true" } }, expectedExtra: { return_base64: true } },
+    {
+      options: {
+        response_format: "b64_json",
+        extra_body: { response_format: "url", return_base64: false },
+      },
+      expectedInline: true,
+      expectedExtra: { response_format: "b64_json" },
+    },
+    {
+      options: {
+        return_base64: false,
+        extra_body: { response_format: "url", return_base64: true },
+      },
+      expectedInline: false,
+      expectedExtra: { response_format: "url" },
+    },
+    {
+      options: {
+        extra_body: {
+          response_format: { unsafe: "value" },
+          return_base64: [false],
+          model: "wrong",
+          prompt: "wrong",
+          image: ["wrong"],
+          mask: "wrong",
+          n: 9,
+          workflow_hint: "wrong",
+        },
+      },
+      expectedInline: true,
+      expectedExtra: { response_format: "b64_json" },
+    },
+    {
+      options: {
+        extra_body: {
+          response_format: "url",
+          image: ["wrong"],
+          mask: "wrong",
+          prompt: "wrong",
+          model: "wrong",
+          n: 9,
+        },
+      },
+      expectedExtra: { response_format: "url" },
+    },
+  ];
+  for (const model of [AGNES_MODEL, "agnes-nested-edit-output"]) {
+    for (const { options, expectedInline, expectedExtra } of cases) {
+      const response = await imageEditRoute.POST(editRequest(model, [REF_A, REF_B], options));
+      assert.equal(response.status, 200, await response.text());
+      const body = calls.at(-1)?.body;
+      assert.equal(body?.return_base64, expectedInline);
+      assert.deepEqual(body?.extra_body, { ...expectedExtra, image: [REF_A, REF_B] });
+      assert.equal(body?.model, "agnes-image-2.5-flash");
+      assert.equal(body?.prompt, "add a red hat");
+    }
+  }
+  assert.equal(calls.length, 2 * cases.length);
+});
+
+for (const [label, output, expected] of [
+  ["explicit false", { return_base64: false }, false],
+  ["explicit b64 overrides false", { response_format: "b64_json", return_base64: false }, true],
+  ["explicit URL overrides true", { response_format: "url", return_base64: true }, false],
+] as const) {
+  test(`Agnes direct and combo edit honor output choice: ${label}`, async () => {
+    await seedAgnesConnection();
+    await combosDb.createCombo({
+      name: "agnes-output-edit",
+      strategy: "priority",
+      models: [AGNES_MODEL],
+    });
+    const calls = captureAgnesRequests();
+    for (const model of [AGNES_MODEL, "agnes-output-edit"]) {
+      const response = await imageEditRoute.POST(editRequest(model, [REF_A], output));
+      assert.equal(response.status, 200, await response.text());
+    }
+    assert.deepEqual(
+      calls.map((call) => call.body.return_base64),
+      [expected, expected]
+    );
+  });
+}
+
+test("Codex local reference size limit skips to Agnes without sending malformed references", async () => {
+  await seedAgnesConnection();
+  await providersDb.createProviderConnection({
+    provider: "codex",
+    authType: "apikey",
+    name: "codex-size-limited",
+    apiKey: "codex-size-fixture",
+    isActive: true,
+    testStatus: "active",
+  });
+  const codexModel = "codex/gpt-image-2.5-flare";
+  const comboName = "codex-size-limited-then-agnes";
+  await combosDb.createCombo({
+    name: comboName,
+    strategy: "priority",
+    models: [codexModel, AGNES_MODEL],
+  });
+  const calls: string[] = [];
+  const oversized = Buffer.alloc(20 * 1024 * 1024 + 1);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(oversized);
+  globalThis.fetch = async (url, init) => {
+    calls.push(String(url));
+    assert.match(String(url), /apihub\.agnes-ai\.com\/v1\/images\/generations$/);
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.extra_body.image[0], `data:image/png;base64,${oversized.toString("base64")}`);
+    return Response.json({ created: 123, data: [{ b64_json: "test-image" }] });
+  };
+  const makeRequest = (model: string) => {
+    const form = new FormData();
+    form.set("model", model);
+    form.set("prompt", "add a red hat");
+    form.set("image", new Blob([new Uint8Array(oversized)], { type: "image/png" }), "source.png");
+    return new Request("http://localhost/v1/images/edits", { method: "POST", body: form });
+  };
+  const direct = await imageEditRoute.POST(makeRequest(codexModel));
+  assert.equal(direct.status, 400);
+  assert.match((await direct.json()).error.message, /20 MiB limit/);
+  assert.equal(calls.length, 0);
+  const combo = await imageEditRoute.POST(makeRequest(comboName));
+  assert.equal(combo.status, 200, await combo.text());
+  assert.equal(calls.length, 1);
+  oversized[0] = 0;
+  const malformed = await imageEditRoute.POST(makeRequest(comboName));
+  assert.equal(malformed.status, 400);
+  assert.equal(calls.length, 1);
+  const smallMalformed = await imageEditRoute.POST(
+    editRequest(comboName, [dataUrlPng([0, 0, 0, 0])])
+  );
+  assert.equal(smallMalformed.status, 400);
+  assert.equal(calls.length, 1);
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    assert.match(String(url), /chatgpt\.com\/backend-api\/codex\/images\/edits$/);
+    return Response.json(
+      { error: { message: "Codex image edit reference exceeds the 20 MiB limit" } },
+      { status: 400 }
+    );
+  };
+  const upstream = await imageEditRoute.POST(editRequest(comboName));
+  assert.equal(upstream.status, 400);
+  assert.equal(calls.length, 2);
+});
+
+for (const [provider, model, apiKey, message] of [
+  ["syntx", "syntx/sora-images/gpt-image-2", "invalid-jwt", /Missing SYNTX JWT/],
+  [
+    "codex",
+    "codex/gpt-image-2.5-flare",
+    null,
+    /Missing (?:Codex|access|OAuth|token|authentication)/i,
+  ],
+] as const) {
+  test(`Local invalid ${provider} edit credential is skipped before independent backup`, async () => {
+    await seedAgnesConnection();
+    const backup = await seedOpenRouterConnection();
+    const primary = await providersDb.createProviderConnection({
+      provider,
+      authType: "apikey",
+      name: `${provider}-invalid-credential`,
+      apiKey,
+      isActive: true,
+      testStatus: "active",
+    });
+    const comboName = `${provider}-invalid-credential-combo`;
+    await combosDb.createCombo({
+      name: comboName,
+      strategy: "priority",
+      models: [
+        { model, connectionId: primary.id },
+        { model: "openrouter/google/gemini-3.1-flash-image-preview", connectionId: backup.id },
+        AGNES_MODEL,
+      ],
+    });
+    const calls: string[] = [];
+    globalThis.fetch = async (url) => {
+      calls.push(String(url));
+      assert.match(String(url), /openrouter\.ai\//);
+      return Response.json({ created: 123, data: [{ b64_json: "test-image" }] });
+    };
+    const direct = await imageEditRoute.POST(editRequest(model));
+    assert.equal(direct.status, 401);
+    assert.match((await direct.json()).error.message, message);
+    assert.equal(calls.length, 0);
+    const response = await imageEditRoute.POST(editRequest(comboName));
+    assert.equal(response.status, 200, await response.text());
+    assert.equal(calls.length, 1);
+
+    // Repair the local credentials, then simulate a real remote authentication refusal.
+    // The identical provider slot may no longer be replayed to any backup.
+    await resetStorage();
+    await seedAgnesConnection();
+    const repairedBackup = await seedOpenRouterConnection();
+    const repaired = await providersDb.createProviderConnection({
+      provider,
+      authType: "apikey",
+      name: `${provider}-valid-credential-fixture`,
+      isActive: true,
+      testStatus: "active",
+      apiKey:
+        provider === "syntx" ? "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.fixture" : "valid-test-key",
+    });
+    const repairedCombo = `${comboName}-repaired`;
+    await combosDb.createCombo({
+      name: repairedCombo,
+      strategy: "priority",
+      models: [
+        { model, connectionId: repaired.id },
+        {
+          model: "openrouter/google/gemini-3.1-flash-image-preview",
+          connectionId: repairedBackup.id,
+        },
+        AGNES_MODEL,
+      ],
+    });
+    calls.length = 0;
+    globalThis.fetch = async (url) => {
+      const address = String(url);
+      calls.push(address);
+      if (provider === "syntx") {
+        assert.match(address, /syntx\.ai\//);
+        if (address.endsWith("/api/v1/chats/upload-files")) {
+          return Response.json({ files: [{ url: "https://r2.syntx.ai/ref.png" }] });
+        }
+        if (address.endsWith("/api/v1/chats")) return Response.json({ uuid: "fixture-chat" });
+        assert.match(address, /api\/v1\/design\/generate/);
+      } else {
+        assert.match(address, /chatgpt\.com\/backend-api\/codex\/images\/edits$/);
+      }
+      return Response.json({ error: { message: "Unauthorized" } }, { status: 401 });
+    };
+    const refused = await imageEditRoute.POST(editRequest(repairedCombo));
+    assert.equal(refused.status, 401, await refused.text());
+    assert.equal(calls.length, provider === "syntx" ? 3 : 1);
+  });
+}
+
+for (const [provider, model, stage] of [
+  ["syntx", "syntx/sora-images/gpt-image-2", "create-chat"],
+  ["syntx", "syntx/sora-images/gpt-image-2", "submit"],
+] as const) {
+  for (const [label, raw, expected] of [
+    [
+      "explicit quota",
+      JSON.stringify({
+        error: { code: "usage_limit_reached", message: "Image request unavailable" },
+      }),
+      200,
+    ],
+    [
+      "policy code with affirmative quota message",
+      JSON.stringify({ error: { code: "content_policy_violation", message: "Quota exceeded" } }),
+      429,
+    ],
+    [
+      "unknown diagnostic beside quota",
+      JSON.stringify({
+        error: {
+          code: "quota_exceeded",
+          message: "Quota exceeded",
+          metadata: { reason: "unknown" },
+        },
+      }),
+      429,
+    ],
+    ["malformed quota-like text", "Quota exceeded: malformed response", 429],
+  ] as const) {
+    test(`Actual ${provider} ${stage} 429 before Agnes: ${label}`, async () => {
+      await seedAgnesConnection();
+      await providersDb.createProviderConnection({
+        provider,
+        authType: "apikey",
+        name: "primary-quota-fixture",
+        apiKey: "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.fixture",
+        isActive: true,
+        testStatus: "active",
+      });
+      const comboName = "provider-structured-quota-then-agnes";
+      await combosDb.createCombo({
+        name: comboName,
+        strategy: "priority",
+        models: [model, AGNES_MODEL],
+      });
+      const calls: string[] = [];
+      const rejection = () =>
+        new Response(raw, { status: 429, headers: { "content-type": "application/json" } });
+      globalThis.fetch = async (url) => {
+        const address = String(url);
+        calls.push(address);
+        if (address.includes("apihub.agnes-ai.com")) {
+          return Response.json({ created: 123, data: [{ b64_json: "test-image" }] });
+        }
+        assert.match(address, /syntx\.ai\//);
+        if (address.endsWith("/api/v1/chats/upload-files")) {
+          return Response.json({ files: [{ url: "https://r2.syntx.ai/ref.png" }] });
+        }
+        if (address.endsWith("/api/v1/chats")) {
+          return stage === "create-chat" ? rejection() : Response.json({ uuid: "fixture-chat" });
+        }
+        assert.match(address, /api\/v1\/design\/generate/);
+        return rejection();
+      };
+      const response = await imageEditRoute.POST(editRequest(comboName));
+      assert.equal(response.status, expected, await response.text());
+      const primaryAttempts = stage === "create-chat" ? 2 : 3;
+      assert.equal(calls.length, primaryAttempts + (expected === 200 ? 1 : 0));
+      assert.equal(
+        calls.some((address) => address.includes("apihub.agnes-ai.com")),
+        expected === 200
+      );
+    });
+  }
+}
+
+test("SYNTX poll quota after accepted image job is not pre-submission quota evidence", async () => {
+  const { runSyntxImageGeneration } = await import("../../open-sse/services/syntxMedia.ts");
+  const { inheritImageDispatchFallbackClassification, imageDispatchFallbackClassification } =
+    await import("../../open-sse/handlers/imageGeneration/fallbackClassification.ts");
+  let submissions = 0;
+  let polls = 0;
+  const fetchImpl: typeof fetch = async (url) => {
+    const address = String(url);
+    assert.match(address, /syntx\.ai\//);
+    if (address.endsWith("/api/v1/chats")) return Response.json({ uuid: "fixture-chat" });
+    if (address.includes("/api/v1/design/generate")) {
+      submissions++;
+      return Response.json({});
+    }
+    assert.match(address, /api\/v1\/chats\/fixture-chat\/messages/);
+    polls++;
+    return Response.json(
+      { error: { code: "quota_exceeded", message: "Quota exceeded" } },
+      { status: 429 }
+    );
+  };
+  await assert.rejects(
+    () =>
+      runSyntxImageGeneration({
+        token: "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.fixture",
+        model: "syntx/sora-images/gpt-image-2",
+        prompt: "add a red hat",
+        fetchImpl,
+        pollIntervalMs: 1,
+      }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal((error as Error & { status: number }).status, 429);
+      const carrier = inheritImageDispatchFallbackClassification(error, { error: error.message });
+      assert.notEqual(imageDispatchFallbackClassification(carrier), "quota");
+      return true;
+    }
+  );
+  assert.equal(submissions, 1);
+  assert.equal(polls, 5);
 });

@@ -54,6 +54,7 @@ import { sanitizeErrorMessage, sanitizeUpstreamDetails } from "../utils/error.ts
 import { isCodexImagesApiModel } from "../config/codexQuotaScopes.ts";
 
 import { hasRequestedOutputFormat, normalizeImageOutput } from "./imageGeneration/outputFormat.ts";
+import { rememberImageFallbackClassification } from "./imageGeneration/fallbackClassification.ts";
 import { prepareFalPreservedOutputOptions } from "./imageGeneration/providerOutputOptions.ts";
 import { handleSDWebUIImageGeneration } from "./imageGeneration/providers/sdWebUI.ts";
 import { handleHyperbolicImageGeneration } from "./imageGeneration/providers/hyperbolic.ts";
@@ -312,9 +313,10 @@ function parseJsonOrNull(value: string): unknown | null {
 export function sanitizeImageProviderError(errorText: string): unknown {
   const parsed = parseJsonOrNull(errorText);
   if (parsed !== null) {
-    return sanitizeUpstreamDetails(parsed) || sanitizeErrorMessage(errorText);
+    const sanitized = sanitizeUpstreamDetails(parsed) || sanitizeErrorMessage(errorText);
+    return rememberImageFallbackClassification(parsed, sanitized);
   }
-  return sanitizeErrorMessage(errorText);
+  return rememberImageFallbackClassification(errorText, sanitizeErrorMessage(errorText));
 }
 
 // #8307 — some ChatGPT accounts can run Codex but lack entitlement for the specific
@@ -411,6 +413,7 @@ const FAL_PRESET_SIZES = {
  *   forwarded from `AUTHZ_HEADER_PEER_LOCALITY` (src/server/authz/headers.ts). Only consumed by
  *   spawn-capable providers (e.g. cursor-agent-image) to enforce Hard Rules #15/#17 without
  *   loopback-gating the whole route for every non-spawning image provider.
+ * @param {string} [options.logPath] - Public route for OpenAI-compatible image call logs; defaults to generations.
  */
 export async function handleImageGeneration({
   body,
@@ -427,6 +430,7 @@ export async function handleImageGeneration({
   // established Fal request shape; a preparer selects the schema-driven native path.
   prepareFalInput = null,
   onCredentialsRefreshed = undefined,
+  logPath = "/v1/images/generations",
 }) {
   // Retirement guards: the retired-provider sets hold bare provider ids only, so testing
   // the `<provider>/` prefix (or the whole model when it carries no slash) covers both the
@@ -534,6 +538,7 @@ export async function handleImageGeneration({
       log,
       signal,
       longJobs,
+      logPath,
     });
   }
 
@@ -972,6 +977,7 @@ export async function handleImageGeneration({
     log,
     signal,
     longJobs,
+    logPath,
   });
 }
 
@@ -1427,6 +1433,7 @@ async function handleOpenAIImageGeneration({
   log,
   signal,
   longJobs,
+  logPath,
 }) {
   const startTime = Date.now();
   body = normalizeOpenAIJpegAlias(provider, body);
@@ -1511,9 +1518,14 @@ async function handleOpenAIImageGeneration({
   const requestBody = JSON.stringify(upstreamBody);
   // #16260 — the deadline always covers the body read (existing budget). The per-connection
   // timeout and caller cancellation (499) only apply with IMAGE_GENERATION_LONG_JOBS on.
-  const fetchOptions = longJobs
-    ? { signal, timeoutMs: longJobs.resolveTimeoutMs(credentials?.providerSpecificData) }
-    : { timeoutMs: getConfiguredTimeout() };
+  const fetchOptions = {
+    ...(longJobs
+      ? { signal, timeoutMs: longJobs.resolveTimeoutMs(credentials?.providerSpecificData) }
+      : { timeoutMs: getConfiguredTimeout() }),
+    ...(providerConfig.format === "agnes-image" && logPath === "/v1/images/edits"
+      ? { noReplay: true }
+      : {}),
+  };
   const outputFetchOptions =
     typeof upstreamBody.output_format === "string" &&
     providerConfig.format !== "xai-image" &&
@@ -1576,7 +1588,7 @@ async function handleOpenAIImageGeneration({
   // Save call log after result is determined
   saveCallLog({
     method: "POST",
-    path: "/v1/images/generations",
+    path: logPath,
     status: result.status || (result.success ? 200 : 502),
     model: `${provider}/${model}`,
     provider,
@@ -2633,14 +2645,17 @@ async function handleCodexImageGeneration({
 
   const token = credentials?.accessToken || credentials?.apiKey;
   if (!token) {
-    return saveImageErrorResult({
-      provider,
-      model,
-      status: 401,
-      startTime,
-      error: "Codex credentials missing accessToken — reconnect the Codex provider",
-      path: logPath,
-    });
+    return {
+      ...saveImageErrorResult({
+        provider,
+        model,
+        status: 401,
+        startTime,
+        error: "Codex credentials missing accessToken — reconnect the Codex provider",
+        path: logPath,
+      }),
+      submissionState: "not-submitted" as const,
+    };
   }
 
   if (isCodexFreePlan(credentials?.providerSpecificData)) {
@@ -2846,7 +2861,7 @@ async function handleCodexImageGeneration({
 
 type CodexImageEditResult =
   | { success: true; data: { created: number; data: Array<Record<string, unknown>> } }
-  | { success: false; status: number; error: unknown };
+  | { success: false; status: number; error: unknown; submissionState?: "not-submitted" };
 
 /**
  * Run a stateless Codex reference-image edit through the native Responses hosted tool.
