@@ -181,7 +181,7 @@ export async function fetchImageEndpoint(
       return {
         success: false,
         status: HTTP_STATUS.SERVICE_UNAVAILABLE,
-        error: error.message,
+        error: sanitizeErrorMessage(error.message),
         submissionState: "not-submitted",
       };
     }
