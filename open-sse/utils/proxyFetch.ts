@@ -17,7 +17,6 @@ import {
 import {
   activeTlsClient,
   isTlsFingerprintEnabled,
-  RequiredProxyNoProxyConflictError,
   RELAY_POOL_AGENT_OPTIONS,
   type FetchWithDispatcher,
   type FetchWithDispatcherOptions,
@@ -77,14 +76,13 @@ const originalFetchWithDispatcher = originalFetch as FetchWithDispatcher;
 const proxyContext = patchState.proxyContext;
 const tlsFingerprintContext = patchState.tlsFingerprintContext;
 
-/** Required egress must never silently override a direct-only policy. */
+/** Honor the same direct-only exclusions as ordinary provider requests. */
 function resolveRequiredProxyRoute(
   targetUrl: string,
   localTarget: boolean | null,
   contextProxy: unknown
 ) {
-  if (localTarget) throw new Error("Required proxy cannot route local targets");
-  if (noProxyMatch(targetUrl)) throw new RequiredProxyNoProxyConflictError();
+  if (localTarget || noProxyMatch(targetUrl)) return { source: "direct", proxyUrl: null };
   const proxyUrl = proxyConfigToUrl(contextProxy);
   if (!proxyUrl) throw new Error("Required proxy context unavailable");
   return { source: "context", proxyUrl };

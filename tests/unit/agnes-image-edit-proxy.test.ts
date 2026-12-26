@@ -622,7 +622,7 @@ for (const combo of [false, true]) {
 for (const combo of [false, true]) {
   for (const env of ["NO_PROXY", "OMNIROUTE_LOCAL_PROVIDER_NODE_HOSTS"] as const) {
     const name = `agnes-${combo ? "combo" : "direct"}-${env}`;
-    test(`${name}: required proxy cannot be bypassed by ${env}`, async (t) => {
+    test(`${name}: required proxy honors direct exclusions in ${env}`, async (t) => {
       const { connection, request } = await scopedAgnesCaller(
         name,
         combo ? `${name}-model` : AGNES_MODEL
@@ -661,20 +661,10 @@ for (const combo of [false, true]) {
       await runWithProxyContext(
         `http://127.0.0.1:${port}`,
         () => {
-          if (env === "NO_PROXY") {
-            assert.throws(
-              () => resolveProxyForRequest("https://apihub.agnes-ai.com/v1/images/generations"),
-              /required proxy.*NO_PROXY/i
-            );
-          } else {
-            assert.throws(
-              () => resolveProxyForRequest("http://agnes-sidecar"),
-              /cannot route local targets/
-            );
-            assert.throws(
-              () => resolveProxyForRequest("http://127.0.0.1"),
-              /cannot route local targets/
-            );
+          for (const target of env === "NO_PROXY"
+            ? ["https://apihub.agnes-ai.com/v1/images/generations"]
+            : ["http://agnes-sidecar", "http://127.0.0.1"]) {
+            assert.deepEqual(resolveProxyForRequest(target), { source: "direct", proxyUrl: null });
           }
         },
         { noFastFail: true, requireAssignedProxy: true }
@@ -682,8 +672,8 @@ for (const combo of [false, true]) {
       const response = await POST(request);
       assert.equal(fetch.mock.callCount(), 1);
       if (env === "NO_PROXY") {
-        assert.ok(!response.ok, "conflicting required proxy and NO_PROXY must refuse the edit");
-        assert.deepEqual(routes, [], "neither direct nor assigned upstream is contacted");
+        assert.equal(response.status, 200);
+        assert.deepEqual(routes, [{ source: "direct", proxyUrl: null }]);
       } else {
         assert.equal(response.status, 200);
         assert.deepEqual(routes, [{ source: "context", proxyUrl: `http://127.0.0.1:${port}` }]);
@@ -1323,8 +1313,8 @@ for (const provider of ["codex", "openai"] as const) {
           ? "https://chatgpt.com/backend-api/codex/images/edits"
           : "https://api.openai.com/v1/images/edits";
       if (mode === "excluded") {
-        assert.ok(!response.ok, "conflicting proxy policies must refuse this edit");
-        assert.deepEqual(calls, []);
+        assert.equal(response.status, 200);
+        assert.deepEqual(calls, [{ url: primaryUrl, proxyUrl: null }]);
         return;
       }
       assert.equal(response.status, 200);

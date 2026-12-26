@@ -79,21 +79,43 @@ for (const [target, exclusion] of [
   ["https://api.openai.com/v1/images/edits", "api.openai.com"],
   ["https://chatgpt.com/backend-api/codex/images/edits", ".chatgpt.com"],
   ["https://apihub.agnes-ai.com/v1/images/generations", "*"],
+  ["http://127.0.0.1/v1/images/edits", ""],
+  ["http://192.168.1.10/v1/images/edits", ""],
+  ["http://agnes-sidecar/v1/images/edits", ""],
 ] as const) {
-  test(`required edit egress refuses NO_PROXY conflict before transport: ${target}`, async (t) => {
-    await withEnv({ NO_PROXY: exclusion, no_proxy: undefined }, async () => {
-      const transport = t.mock.fn(async () => new Response("must not send"));
-      await assert.rejects(
-        () =>
-          runWithProxyContext(
-            { type: "http", host: "127.0.0.1", port: 7897 },
-            () =>
-              proxyFetch(target, { method: "POST", body: "synthetic" }, { undiciFetch: transport }),
-            { noFastFail: true, requireAssignedProxy: true }
-          ),
-        /required proxy.*NO_PROXY/i
-      );
-      assert.equal(transport.mock.callCount(), 0);
-    });
+  test(`required edit egress honors direct exclusions: ${target}`, async (t) => {
+    await withEnv(
+      {
+        NO_PROXY: exclusion,
+        no_proxy: undefined,
+        OMNIROUTE_LOCAL_PROVIDER_NODE_HOSTS: "agnes-sidecar",
+      },
+      async () => {
+        const transport = t.mock.fn(async () => new Response("direct"));
+        const response = await runWithProxyContext(
+          { type: "http", host: "127.0.0.1", port: 7897 },
+          () => {
+            assert.deepEqual(resolveProxyForRequest(target), { source: "direct", proxyUrl: null });
+            if (exclusion !== "*") {
+              assert.deepEqual(resolveProxyForRequest("https://example.com/v1/images/edits"), {
+                source: "context",
+                proxyUrl: "http://127.0.0.1:7897",
+              });
+            }
+            return proxyFetch(
+              target,
+              { method: "POST", body: "synthetic" },
+              {
+                undiciFetch: transport,
+                nativeFetch: transport,
+              }
+            );
+          },
+          { noFastFail: true, requireAssignedProxy: true }
+        );
+        assert.equal(await response.text(), "direct");
+        assert.equal(transport.mock.callCount(), 1);
+      }
+    );
   });
 }
