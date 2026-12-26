@@ -1,6 +1,7 @@
 import { getFalCompatibilityPreparer } from "@/lib/fal/compatibility";
 import { getImageLongJobOptions } from "@/lib/images/imageGenerationLongJobs";
 import { resolveAndRunImageEditWithProxy } from "./editProxy.ts";
+import { isBuiltinOpenAIEditProvider } from "./openAIEdit.ts";
 import { handleImageGeneration } from "@omniroute/open-sse/handlers/imageGeneration.ts";
 import type { ImageComboDispatchResult } from "@omniroute/open-sse/services/imageCombo.ts";
 import * as log from "@/sse/utils/logger";
@@ -21,6 +22,34 @@ export function isAgnesEditTarget(
   providerConfig: ReturnType<typeof getImageProvider> | null
 ): boolean {
   return providerConfig?.format === "agnes-image" && parsed.model === "agnes-image-2.5-flash";
+}
+
+/** In the new Agnes combo, cover every remaining adapter before it can upload or submit. */
+export function dispatchScopedAgnesComboBackup(
+  target: {
+    parsed: ReturnType<typeof parseImageModel>;
+    providerConfig: ReturnType<typeof getImageProvider> | null;
+  },
+  credentials: unknown,
+  strictComboId: string | null | undefined,
+  apiKeyId: string | undefined,
+  edit: () => Promise<ImageComboDispatchResult>
+) {
+  const { parsed, providerConfig } = target;
+  // Native Agnes, Codex and OpenAI already resolve their own strict proxy context.
+  if (
+    strictComboId === undefined ||
+    isAgnesEditTarget(parsed, providerConfig) ||
+    providerConfig?.format === "codex-responses" ||
+    isBuiltinOpenAIEditProvider(providerConfig)
+  )
+    return edit();
+  const connectionId = (credentials as { connectionId?: unknown } | null)?.connectionId;
+  return resolveAndRunImageEditWithProxy(
+    typeof connectionId === "string" ? connectionId : null,
+    edit,
+    { strictComboId, apiKeyId }
+  );
 }
 
 /** Legacy single-reference adapters must not discard references in Agnes-bearing combos. */

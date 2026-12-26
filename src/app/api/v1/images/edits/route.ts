@@ -89,6 +89,7 @@ import {
   agnesComboReferenceRejection,
   agnesEditValidationError,
   dispatchAgnesEdit,
+  dispatchScopedAgnesComboBackup,
   isAgnesEditTarget,
   recoverAgnesEditState,
   type AgnesEditInput,
@@ -365,13 +366,7 @@ function isSupportedBuiltinEditFormat(
   );
 }
 
-/**
- * Decide whether a prefix-resolved combo target can service an image edit, and
- * return the credential key to resolve it with. Mirrors postHandler's provider
- * branches: codex-responses, fal-ai edit models, adobe-firefly, syntx, leonardo,
- * Antigravity/gemini-image, built-in OpenAI, OpenRouter, LunaRoute, and custom
- * OpenAI-compatible nodes are edit-capable.
- */
+/** Resolve the credential key for targets with an edit-capable adapter. */
 function classifyImageEditTarget(
   resolvedModel: string,
   parsed: ReturnType<typeof parseImageModel>,
@@ -429,11 +424,7 @@ async function runDirectAgnesEdit(
   );
 }
 
-/**
- * Dispatch a single edit-capable target with already-resolved credentials, and
- * return a normalized {success,data,status,error}. Reuses the same provider
- * handlers postHandler uses for the single-model path.
- */
+/** Dispatch a resolved edit-capable combo target through the native provider handler. */
 async function dispatchImageEditTarget(
   target: EditComboTarget,
   credentials: unknown,
@@ -859,13 +850,21 @@ async function resolveScopedEditCombo(comboName: string, ctx: ImageEditContext) 
   }
   const scoped = await scopeComboTargetsForKey(editTargets, ctx.keyScope, comboName);
   if (scoped.rejection) return { response: scoped.rejection };
-  return { projected, editTargets, scoped };
+  const resolveCredentials = (_provider: string, target: EditComboTarget) =>
+    getProviderCredentialsWithQuotaPreflight(
+      target.credKey,
+      null,
+      narrowMediaConnectionScope(scoped.allowedConnections, pinnedConnectionIds(target)),
+      target.resolvedModel,
+      imageQuotaPreflightOptions(target.credKey)
+    );
+  return { projected, editTargets, scoped, resolveCredentials };
 }
 
 async function executeImageEditCombo(comboName: string, ctx: ImageEditContext): Promise<Response> {
   const resolved = await resolveScopedEditCombo(comboName, ctx);
   if ("response" in resolved) return resolved.response;
-  const { projected, editTargets, scoped } = resolved;
+  const { projected, editTargets, scoped, resolveCredentials } = resolved;
   const compatibleTargets = filterAgnesCompatibleEditTargets(scoped.targets, ctx);
   if (compatibleTargets instanceof Response) return compatibleTargets;
   const maskFilteredTargets = maskHonoringEditTargets(compatibleTargets, ctx.hasMask);
@@ -891,14 +890,7 @@ async function executeImageEditCombo(comboName: string, ctx: ImageEditContext): 
     quotaOnlyFallback,
     resolveProvider: (target) => ({ provider: target.credKey, model: target.parsed.model }),
     requestedImageCount: resolveRequestedImageCount(ctx.options?.n),
-    resolveCredentials: (_provider, target) =>
-      getProviderCredentialsWithQuotaPreflight(
-        target.credKey,
-        null,
-        narrowMediaConnectionScope(scoped.allowedConnections, pinnedConnectionIds(target)),
-        target.resolvedModel,
-        imageQuotaPreflightOptions(target.credKey)
-      ),
+    resolveCredentials,
     isRateLimited: isAllRateLimitedCredentials,
     dispatch: ({ target, credentials }) =>
       runImageRequestWithAccounting(
@@ -910,14 +902,21 @@ async function executeImageEditCombo(comboName: string, ctx: ImageEditContext): 
           projected.combo.strategy || "priority"
         ),
         () =>
-          dispatchImageEditTarget(
+          dispatchScopedAgnesComboBackup(
             target,
             credentials,
-            ctx,
-            projected.combo.id ?? null,
-            strictAgnesCombo,
-            quotaOnlyFallback,
-            openAIMask
+            strictAgnesCombo ? (projected.combo.id ?? null) : undefined,
+            ctx.accounting.apiKeyInfo?.id ?? undefined,
+            () =>
+              dispatchImageEditTarget(
+                target,
+                credentials,
+                ctx,
+                projected.combo.id ?? null,
+                strictAgnesCombo,
+                quotaOnlyFallback,
+                openAIMask
+              )
           )
       ),
     onSuccess: async (credentials, target) => {

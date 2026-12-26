@@ -1278,3 +1278,100 @@ for (const provider of ["openai", "codex"] as const) {
     assert.deepEqual(calls, []);
   });
 }
+
+for (const mode of ["active", "inactive", "legacy"] as const) {
+  test(`OpenRouter fallback in Agnes combo enforces selected egress (${mode})`, async () => {
+    await seedAgnesConnection();
+    const backup = await seedOpenRouterConnection();
+    const { createProxyAndAssign, updateProxy } = await import("../../src/lib/db/proxies.ts");
+    const { resolveProxyForRequest } = await import("../../open-sse/utils/proxyFetch.ts");
+    const { proxy } = await createProxyAndAssign(
+      { name: "backup-proxy", type: "http", host: "127.0.0.1", port: 7878 },
+      { scope: "account", scopeId: backup.id }
+    );
+    if (mode === "inactive") await updateProxy(proxy.id, { status: "inactive" });
+    const model = "strict-agnes-openrouter-proxy";
+    await combosDb.createCombo({
+      name: model,
+      strategy: "priority",
+      models: [
+        ...(mode === "legacy" ? [] : [AGNES_MODEL]),
+        "openrouter/google/gemini-3.1-flash-image-preview",
+      ],
+    });
+    const calls: string[] = [];
+    let backupProxy: string | null = null;
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.includes("apihub.agnes-ai.com")) {
+        return Response.json(
+          { error: { code: "quota_exceeded", message: "Quota exhausted" } },
+          { status: 429 }
+        );
+      }
+      assert.match(url, /openrouter\.ai/);
+      backupProxy = resolveProxyForRequest(url).proxyUrl;
+      return Response.json({ data: [{ b64_json: "fixture" }] });
+    };
+    const response = await imageEditRoute.POST(editRequest(model));
+    if (mode === "inactive") {
+      assert.ok(!response.ok, "unavailable assigned proxy must fail closed");
+      assert.equal(calls.length, 1, "no reference reaches OpenRouter");
+    } else {
+      assert.equal(response.status, 200, await response.text());
+      assert.equal(calls.length, mode === "legacy" ? 1 : 2);
+      assert.equal(backupProxy, mode === "legacy" ? null : "http://127.0.0.1:7878");
+    }
+  });
+}
+
+for (const active of [true, false]) {
+  test(`Agnes combo backup enforces proxy before LunaRoute uploads (active=${active})`, async () => {
+    await seedAgnesConnection();
+    const backup = await providersDb.createProviderConnection({
+      provider: "lunaroute",
+      authType: "apikey",
+      name: "lunaroute-proxy-backup",
+      apiKey: "lunaroute-fixture",
+      isActive: true,
+      testStatus: "active",
+    });
+    const { createProxyAndAssign, updateProxy } = await import("../../src/lib/db/proxies.ts");
+    const { resolveProxyForRequest } = await import("../../open-sse/utils/proxyFetch.ts");
+    const { proxy } = await createProxyAndAssign(
+      { name: "backup-upload-proxy", type: "http", host: "127.0.0.1", port: 7879 },
+      { scope: "account", scopeId: backup.id }
+    );
+    if (!active) await updateProxy(proxy.id, { status: "inactive" });
+    const combo = "agnes-lunaroute-proxy";
+    await combosDb.createCombo({
+      name: combo,
+      strategy: "priority",
+      models: [AGNES_MODEL, "lunaroute/qwen-image-edit-2511"],
+    });
+    const calls: string[] = [];
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.includes("apihub.agnes-ai.com"))
+        return Response.json(
+          { error: { code: "quota_exceeded", message: "Quota exhausted" } },
+          { status: 429 }
+        );
+      assert.match(url, /gw\.lunaroute\.com\/v1\/images\//);
+      assert.equal(resolveProxyForRequest(url).proxyUrl, "http://127.0.0.1:7879");
+      return Response.json(
+        url.endsWith("/uploads") ? { id: "reference-id" } : { data: [{ b64_json: "fixture" }] }
+      );
+    };
+    const response = await imageEditRoute.POST(editRequest(combo, [REF_A, REF_B]));
+    if (active) {
+      assert.equal(response.status, 200, await response.text());
+      assert.equal(calls.length, 4, "Agnes refusal, two reference uploads, then edit");
+    } else {
+      assert.ok(!response.ok);
+      assert.equal(calls.length, 1, "no source image is uploaded through a different egress");
+    }
+  });
+}
