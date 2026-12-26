@@ -328,6 +328,9 @@ export function hasAmbientProxyContext(): boolean {
 }
 export const isDirectFetchContext = () => proxyContext.getStore() === DIRECT_PROXY_CONTEXT;
 
+/** Required request egress cannot be inherited by a spawned browser process. */
+export const hasRequiredProxyContext = () => requiredProxyContext.getStore() === true;
+
 /** Read the current proxy context store (internal transport helper). */
 export function getActiveProxyContext(): unknown {
   return proxyContext.getStore();
